@@ -156,6 +156,14 @@
     if (n < 1024 * 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + ' M';
     return (n / (1024 * 1024 * 1024)).toFixed(2) + ' G';
   }
+  // Remaining time as "1:05" / "1:02:03"; '' when unknown.
+  function fmtEta(secs) {
+    if (!isFinite(secs) || secs < 0) return '';
+    secs = Math.ceil(secs);
+    const h = Math.floor(secs / 3600), m = Math.floor((secs % 3600) / 60), sec = secs % 60;
+    const p = (n) => String(n).padStart(2, '0');
+    return h > 0 ? `${h}:${p(m)}:${p(sec)}` : `${m}:${p(sec)}`;
+  }
   function fmtDate(secs) {
     if (!secs) return '';
     const d = new Date(secs * 1000);
@@ -1144,6 +1152,40 @@
   // one host only happen for opposite-direction / R2R drops (same-direction
   // drops are folded into the running job by initiateTransfer). Rows are mutated
   // in place (by leaf.id) to avoid a full re-render on each tick.
+  // ---- Speed / ETA ----
+  // Rate over a sliding window of (time, bytes) samples taken from the
+  // snapshots. A window (rather than instantaneous deltas) keeps the ETA from
+  // jittering with SFTP chunk timing. `reset()` drops history when a counter
+  // restarts (R2R leaves go download → upload and their byte count restarts).
+  const RATE_WINDOW_MS = 5000;
+  function makeRate() {
+    const samples = [];
+    return {
+      push(bytes, now) {
+        samples.push([now, bytes]);
+        while (samples.length > 2 && now - samples[0][0] > RATE_WINDOW_MS) samples.shift();
+      },
+      reset() { samples.length = 0; },
+      // bytes/sec, or 0 until there's at least ~0.5s of history to go on.
+      get() {
+        if (samples.length < 2) return 0;
+        const [t0, b0] = samples[0], [t1, b1] = samples[samples.length - 1];
+        const dt = (t1 - t0) / 1000;
+        return dt >= 0.5 ? Math.max(0, (b1 - b0) / dt) : 0;
+      },
+    };
+  }
+
+  // Bytes still to move for a leaf. R2R counts both legs (download to the
+  // relay temp + upload), matching the job's doubled totalBytes.
+  function leafRemaining(leaf, r2r) {
+    const size = leaf.size || 0;
+    if (leaf.status === 'waiting') return r2r ? 2 * size : size;
+    if (leaf.status !== 'active') return 0;
+    const left = Math.max(0, size - (leaf.transferred || 0));
+    return r2r && leaf.phase === 'download' ? left + size : left;
+  }
+
   function iconFor(leaf) {
     return fileIcon(leaf.name, false);
   }
@@ -1160,17 +1202,28 @@
     const fill = document.createElement('span'); fill.className = 'leaf-fill';
     bar.appendChild(fill);
     const meta = document.createElement('span'); meta.className = 'leaf-meta';
+    const eta = document.createElement('span'); eta.className = 'leaf-eta';
     const cancel = document.createElement('button');
     cancel.className = 'leaf-cancel'; cancel.type = 'button';
     cancel.textContent = '✕'; cancel.title = 'Cancel this file';
     cancel.addEventListener('click', () => { cancel.disabled = true; Api.cancelTransfer(jobId, leaf.id).catch(() => {}); });
 
-    li.append(icon, name, bar, meta, cancel);
-    return { el: li, fill, meta, name, cancel };
+    li.append(icon, name, bar, meta, eta, cancel);
+    return { el: li, fill, meta, eta, name, cancel, rate: makeRate(), phase: null };
   }
 
-  function applyLeafState(entry, leaf) {
+  function applyLeafState(entry, leaf, r2r, now) {
     entry.el.dataset.status = leaf.status;
+    if (leaf.status === 'active') {
+      if (entry.phase !== (leaf.phase || null)) { entry.phase = leaf.phase || null; entry.rate.reset(); }
+      entry.rate.push(leaf.transferred || 0, now);
+      const bps = entry.rate.get();
+      entry.eta.textContent = bps > 0 ? fmtEta(leafRemaining(leaf, r2r) / bps) : '–:––';
+      entry.eta.title = bps > 0 ? `${fmtSize(bps)}/s` : '';
+    } else {
+      entry.eta.textContent = '';
+      entry.eta.title = '';
+    }
     const terminal = leaf.status === 'done' || leaf.status === 'error' || leaf.status === 'cancelled';
     entry.cancel.hidden = terminal;
     if (leaf.status === 'active') {
@@ -1217,6 +1270,8 @@
   function updateLeaves(t, leaves) {
     const s = t.section;
     const frag = document.createDocumentFragment();
+    const r2r = t.direction === 'r2r';
+    const now = Date.now();
     let appended = false;
     for (const leaf of leaves) {
       let entry = s.leafRows.get(leaf.id);
@@ -1226,7 +1281,7 @@
         frag.appendChild(entry.el);
         appended = true;
       }
-      applyLeafState(entry, leaf);
+      applyLeafState(entry, leaf, r2r, now);
     }
     if (appended) s.list.appendChild(frag);
   }
@@ -1251,7 +1306,21 @@
         ? ` — ${labelFor(active[0])}`
         : ` — ${labelFor(active[0])} (+${active.length - 1} more)`;
     s.text.textContent = `${verb}${counter}${activeLabel}`;
-    s.meta.textContent = `${fmtSize(snap.transferredBytes)} / ${fmtSize(snap.totalBytes)}  ${pct.toFixed(0)}%`;
+    // Job ETA: aggregate rate over all workers vs. bytes left on leaves that
+    // will still run (cancelled/failed leaves don't count toward what's left).
+    const now = Date.now();
+    if (!t.rate) t.rate = makeRate();
+    t.rate.push(snap.transferredBytes || 0, now);
+    const bps = t.rate.get();
+    const r2r = snap.direction === 'r2r';
+    const remaining = (snap.leaves || []).reduce((sum, l) => sum + leafRemaining(l, r2r), 0);
+    let tail = '';
+    if (snap.status === 'running' && !snap.cancelled && snap.totalFiles > 0) {
+      tail = bps > 0
+        ? `  ${fmtSize(bps)}/s  ${fmtEta(remaining / bps)} left`
+        : '  –:–– left';
+    }
+    s.meta.textContent = `${fmtSize(snap.transferredBytes)} / ${fmtSize(snap.totalBytes)}  ${pct.toFixed(0)}%${tail}`;
     if (snap.cancelled) s.cancelBtn.disabled = true;
 
     if (snap.leaves && snap.leaves.length) updateLeaves(t, snap.leaves);

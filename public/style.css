@@ -429,7 +429,7 @@ body.show-dates .tree-head .th-date { display: block; }
 .transfer-list:empty { display: none; }
 .transfer-list li.leaf {
   display: grid;
-  grid-template-columns: 1.3em minmax(0, 1fr) 90px 150px 1.6em;
+  grid-template-columns: 1.3em minmax(0, 1fr) 90px 150px 5.5em 1.6em;
   align-items: center;
   gap: 0.5rem;
   padding: 0.2rem 0.75rem;
@@ -463,6 +463,13 @@ body.show-dates .tree-head .th-date { display: block; }
   color: #9ca3af;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.transfer-list .leaf-eta {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+  color: #93c5fd;
   white-space: nowrap;
 }
 .transfer-list li[data-status="waiting"] .leaf-fill { background: #4b5563; }
